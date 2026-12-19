@@ -18,13 +18,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # Runner already has the Android SDK; only accept licenses / make sure API 34 exists (never fails the job)
+      - name: Prepare Android SDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          set +e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          if [ -n "$SDKM" ]; then
+            yes 2>/dev/null | "$SDKM" --licenses > /dev/null 2>&1
+            "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1
+          else
+            echo "sdkmanager not found, using preinstalled SDK as is"
+          fi
+          ls "$ANDROID_HOME/platforms" 2>/dev/null
+          exit 0
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -250,8 +257,4 @@ jobs:
           qR0MaKqkoqJkNlSk+EapcM4RAkqTn2jaJx4PRKkDWRINuPhD0QpYj+JHPIGSS9JSPQ3oBSuRlUDc
           Tj9vp8XRS80wuhiZMNfwFw0B/vM9uvymbavEOYFzbYfpF9JCCD47vx6LGIBL9Wp5DlbOP2L2Yh0b
           6sbsxfFdmhMzuEBOhlCfM6idnYsplde3zRbnmcRpRWxZIyoI2kg5XY/jSImpkM0yKhcd7GVTUcDm
-          UABxjIAQGIlZlzAT0FqsZ0KBXPTR/VJTXfJJUYdIjuEYQpSHnpW0ykQwRDIoasok8i3HZcNP9WSO
-          DVn4fAJap7KRUXuTbMSwk1etprJ4wfQ5ZrPn32AAvDuZ92tUTCdMm6uyVevT9fy4w3FEoxQ3czxI
-          VX4EGwS/9mMbwwq0fuoPmieNzvvWke6gHdfVN+pwfcuiWzlgaXeVGV8qjYjTUVxkTivoSCe8oAYc
-          4yte3Qt/HozSYZnVJkFxSvQOylJXUbzoUC41t0ZsH+pblF4WMVJLyHjVxgZLI2VK0UCDlXPhEJNX
-          /mn+CenTBZn04+739DAiTokD5oApUpoBm7FZaFs9Gw
+          
