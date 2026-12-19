@@ -2,284 +2,218 @@ name: Build APK
 
 on:
   push:
-    branches: [ '**' ]
-    tags: [ '**' ]
+    branches: ["**"]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "README.txt"]
+  pull_request:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Kya build karna hai?"
+        type: choice
+        options: [both, debug, release]
+        default: both
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRADLE_VERSION: "8.7"
+  JAVA_VERSION: "17"
+  APP_NAME: MIUIGoodLocks
 
 jobs:
   build:
+    name: Build (${{ github.event.inputs.build_type || 'both' }})
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Prepare Android SDK
+      # Project files seedhe repo me hon YA repo root me .zip ho - dono chalta hai
+      - name: Find project (unzip if needed)
         run: |
-          set +e
-          SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
-          if [ -n "$SDKM" ]; then
-            yes 2>/dev/null | "$SDKM" --licenses > /dev/null 2>&1
-            "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1
+          if [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+            echo "Project files repo root me mil gaye"
+            exit 0
           fi
-          exit 0
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      # The whole project is stored at the very END of this file (lines starting with #P).
-      - name: Create project files
+          ZIP="$(ls -t ./*.zip 2>/dev/null | head -n 1 || true)"
+          if [ -z "$ZIP" ]; then
+            echo "::error::settings.gradle nahi mila aur repo root me koi .zip bhi nahi"
+            ls -la; exit 1
+          fi
+          echo "Zip use ho raha hai: $ZIP"
+          mkdir -p _proj
+          unzip -q -o "$ZIP" -d _proj
+          SETTINGS="$(find _proj \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/__MACOSX/*' | head -n 1)"
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::zip me settings.gradle nahi hai"
+            find _proj -maxdepth 3 | head -50; exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+      - name: Read version from app/build.gradle
+        id: meta
         run: |
-          mkdir -p "$RUNNER_TEMP/proj"
-          grep '^#P ' .github/workflows/build.yml | cut -c4- | base64 -d > "$RUNNER_TEMP/p.txz" 2>/dev/null
-          if [ "$(sha256sum "$RUNNER_TEMP/p.txz" | cut -d' ' -f1)" != "5a4ed07d6dc3ea477ef053e59d368d9159f9c37e0280a7cfa5ee9d428662ba0a" ]; then
-            echo "ERROR: build.yml is incomplete - the #P lines at the END of the file were cut off when pasting."
-            echo "Fix: open build.yml again, copy the WHOLE file in parts if needed, make sure the last line starts with #P and commit again."
+          G="$PROJECT_DIR/app/build.gradle"
+          if [ ! -f "$G" ]; then
+            echo "::error::app/build.gradle nahi mila (zip/repo me app/build.gradle hona zaroori hai)"
             exit 1
           fi
-          tar xJf "$RUNNER_TEMP/p.txz" -C "$RUNNER_TEMP/proj"
-          ls -la "$RUNNER_TEMP/proj"
-
-      - name: Build debug + release APK
-        run: |
-          cd "$RUNNER_TEMP/proj"
-          for i in 1 2; do
-            if gradle assembleDebug assembleRelease --no-daemon --console=plain 2>&1 | tee build.log; then
-              exit 0
-            fi
-            echo "Attempt $i failed, retrying..."; sleep 10
-          done
-          echo "=========== REAL ERROR (What went wrong) ==========="
-          grep -n -A12 "What went wrong" build.log | head -60 || true
-          exit 1
-
-      - name: Collect APKs and checksums
-        run: |
-          mkdir -p out
-          cp "$RUNNER_TEMP"/proj/app/build/outputs/apk/debug/*.apk out/
-          cp "$RUNNER_TEMP"/proj/app/build/outputs/apk/release/*.apk out/
-          cd out && sha256sum *.apk > SHA256SUMS.txt
-
-      - uses: actions/upload-artifact@v4
+          VN="$(grep -oP 'versionName\s*["'\'']\K[^"'\'']+' "$G" | head -n1 || true)"
+          VC="$(grep -oP 'versionCode\s+\K[0-9]+' "$G" | head -n1 || true)"
+          echo "version=${VN:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "code=${VC:-0}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${VN:-unknown} (code ${VC:-0})"
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
         with:
-          name: MIUIBlock-apk
-          path: out/*
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
 
-# ---- project data below, do not edit ----
-#P /Td6WFoAAATm1rRGAgAhARwAAAAQz1jM4Rf/LiZdABcLvBx9AZXAHUo+eRXCzCajYxn0YICCAzwk
-#P 5PLStm3abarz1VrPzGyW80cL4g6b1HP+Wg+XTcjT/yyNLspVXi1kAjOMEyQjN3tkQenErs6TIQDy
-#P yKSI2PP9Yddc2K/RLGTIAy5tHOm8tBForvbv1YDsFH1mj8f9dVT5uZ/nAo/PS7//c+AXwYD/dvXb
-#P 6VSKcFxSHKYDwturCpdSZ0GcCN0ca/Iaw6OPtXj8313yVDe43zhhYTdrvXhQyd8rsdH7nQkkTghr
-#P UFYtzLfAFmuhMpTS1KTtpZ/k2rhn4FtNlps2p9eE2i9k2oXUuB5n5fKeVrfZvQ/Hgmc4oI1oK2D+
-#P wOcaOarH017M3Hm7dBJxADL6qpaIbkB8/Q2ockolq1doxkmJ69REhHX/kStRQ4XXtEAfXxLfcxro
-#P oSqmhxvw9JNoSmuzdf5xfeutYjQ1jZxFtVk4nVCMwHN2F8DF/6ue1fv/xv0a1rpUpCQnbXAGaKJY
-#P zGxDQT5NftxUPmQJTPAjaunuFgQ0ByMbnF9+phVKchH8zn/Eb2iPzrUMGHuihTVGs+xUo467dgOG
-#P Jy3HNLdIC8ZXAZ61UOg9vC6CFQeofCDKiKLVFAw31C/sqwMj2UMOGj0dAXWCZ/BHSSBOhdAnCC+i
-#P IW9b/ineH/9GyzbNf3CclkBp7pwMpuex4S1hYtaIufSJusV3HUSCZAgkx0JPSHdN/J3EzylxoLK6
-#P MCGatx2qrIYkh4cjRij3HxDaCfORw4dcVZhAr8jjI7LkB0JM4bbbPV515W4kK36flBit4NJiIX6w
-#P NNS6LSbGvK6NgD1zYZsrKUSIxyhRtrjh5NyKTI34H2o5/iVu9i47iU9kDALGBsG/RB6wwSCEvrqS
-#P 0OZ724nWbK6oRVeXU2g698G3yLctPLEuIOLTHtiyFCIdsC8+cbGE7T+X9Rv6ZDq+J+BH6GRY6CnN
-#P Xz6kd60hN4cS9Aml+E244spK3OM1kUqHh3LtjJ3wBoosCeYnI4ngeaEPVJoVCwZs/+TYDL2tdzaw
-#P p4b+t2axku1RKHp4sMXU+Hc7EHOdicSSh6mRtrtx1VQENU/A5RK2Os6jdJ7MtLTdS3yoCc3elzC2
-#P gNTICP7HmRtSc6o2T7iCgfU6OoheTU967mceyOiqsb0RX2gl8FX43OGTfyaYVfoec17Cw1hocX/m
-#P tyMXwwo05ulg8z0y7zYCeu/SHDeGYvKFShLRJbYQeWxdFckjcyl1RiN4wNm+fJHtgMXPpgLZMLqL
-#P 4rWWID56G8RxxV7krzcSPTLtmlqv0BBJgzz9sqLa/Jh/6YliuF6cHP+aj9xl9OOrHrjwi1aivwZ6
-#P NFBlc1aj/kImuQvKSKoRoHZpWJQPfm+eW2HlbDc4vUsjRWSP2C6Q4KQc6KS3G0lkJnZgM62PRw0U
-#P WkDxZQrv/FFMc944ZHMaof7iofw8aYHyvw7/WN5ux9jTOzTGERwhw3p7qP7/koNKfeztk2ut7zRe
-#P aEuHf9Sd0LGweqlFT+toG0fMKqj/VwVP4rELjA7VTytdupxtctmXf9oJ0X2OJLOnChRV2sZby3/m
-#P NSAz0WScVfZJNuAjY3J+cXfHU7rAu1q95miFnRiXhSks9awx85UjjkFOHp/VKfbrZSFTf4Krgo1S
-#P CmozGj79YM6HanPjx+yNRnIYe+dSNB+dM02F7wETqLRUiC+mN97vnBfyvWh/NsqzwGQEhHcsgkwJ
-#P sEsZOHOmtgtxQO0CcJPGF6ADFNXPrx8v8017ISMjA/vxy3cjV369uvWyEjGOrDct55GTpn1eFCib
-#P 8O0k5y3ooQ4mKswRYEZVwhFci1Q/wqCwK8pfO1zwu1Bv8yhKFCLRuVsY5FrjaJO67laaz4aS+rY4
-#P Rd9S3LJM40sPNLCNmP9SfIsssU65UtoxWUWvxF0/sDtrn6zc3bXmy/97FemBzoq8aL49zBmDa01f
-#P hDDFYtkw9PQn831in772wpSL6r03v0Yo9dmieCQ2RPE2F/Eeg7d3pzRc3zVGC2uvRX3Nn3YPweYV
-#P b9obkFBcFcclOw+VCDb8ZiUiUGxo6HDgV2BxFpQx/Srq6cBikcPUYZqom6vF68fdb8Zn/4NHwwXP
-#P HEoZeHSnn19F0Kwm8rGYr9RA4rvjS1IqB0dC+HTP9MjeA0UqlSyRG8tZteG2v42G7aBTRj9ZfCli
-#P TFTD7X8Ug4mwgWitObZw/nH0c+Hb+X/Vztlxel57KM+MArRAvxaGHVNApKaK9IzIZFfxbPHJ0aa2
-#P xbxA0aOR7VJE54T5xppf/38s4Dc18DihC7pmzjLAsEDN8zylEsnaJh4s+5FCPoPPUo+LwGjXCIqw
-#P nXIQRfqKKQE7jO8YXtbvI9Bu9HU6fSG7nzTeJOznFwPYpQC58ALYv7GU+dUdR2At4U1BOFWB7RXJ
-#P Fa9yeGpHia+xCxtF1mu7Z4tNwkZJFKmxS7+8N1cUCfge08jIKHrSEjbzK7lHT1zfNmCjyx+HLu0B
-#P UbKAQ+0pl/VmkSzjr4+gfDodEFx6U1DWcaA4d9PRduFZgYn05/feznHoH8nefoBjzz/3BN3tPxrR
-#P L9VzpFWWFgPPyci2ThJk/N90H3HrJO7fkqzwYSdUTPZ4kFK3mY8Pcdps0TRPiZo5vJdIXek/9MfR
-#P pOhto75TJZcXAkK2F2Ait8jAHHx3c+6HHw3XRUQ4p2217kNwyoiOW7IPXOiLvm446g+s+lApE4CO
-#P puSENQjuibT8Ugvpk2dd3++9z8dzGU5MUE5cSzg91JX7rttNreM30dJ4zuso7tnnsGnJVZdXW8GN
-#P 2mlm1GGjmHSVPIxbMLKz1agjmQJFAyNEyeKQZZ/B1rYe//WJENWacq/l6UOOPQ9EpxlmGAeuCjjt
-#P jZu4PcHFlHdPqe6iexL+gyK+LXFR+UwUenJ3Zm+TE/HkPIRXZxMU/oYkmaGbgaKlE4cAyTQbxQT4
-#P ZWXAulfAdWcP7Xmmbjmerf7CkWYbwjdXNH4TSxgHbZWV5OBwFzDMqdIuqgRr6UWw32dzdOY5uKZ8
-#P H6BAjHikaDgevgcsVlpQlcj/HQJo0tnqT+ghlBsZAK9xJUdVy0EB5KCvFai2zeD/LYTIPV/eHWhn
-#P p9+yZMmwD3ZQF93fDQ3VTDJydnNTI1QLPaW+33NKtrvAYS/hWQz1XB8wlCcB4se6bE1G7GvBlmrT
-#P bwFZtu9HpAXyeVsFW80VpY6LdQPMCzMfF9Xpo0LljzHHyh96gwUZjd+VglHIA+PNMb0En+tPxRPJ
-#P YAiOQp6xnQ3xunmKpX4vKXXxdlsg4X/bg39VDxvs/fEllu3QJM3ozNswBIKr4WHihqmT8X3gYlT4
-#P bMfJMSl55Ao8jQeyEZj8qeG7f6cVSPgF5NJZwlp6WbBechb5SBl/NFYPI9D7T919VB0qni2+frsb
-#P mJK0aU3vE3aQChSvnuNK2OBFCRfjc9rd6pI1HF4f6A5Dc64QY97WoSA4JYMdns7mio3xUMhZwz0s
-#P hdp8poZXhb4gtm+VJtsc49HFQdrx/75uy6zom9GDRidA/KYZko6BWmGkoiJtkp2WwxfpogJQRVUZ
-#P hL7FyHJQdqSF7dqnoQ1NA7cWnKZCnjBUx/VD+/7T3yji7XTxwk1XKnLyMItYfaUxKvH6sEtUKsoy
-#P KF9zEEVIrAWYvSMenoTgJOKH9ioex0Z/V/UyQh/L8E2Pdshxol0sXiuDhz5ZglInsLUV1biasqPk
-#P oOyQzoFmtwp8Vs/fy6pdCUEcDp0ZyaM0iIuYaolUkim74A+rzQ+5LzRebwNbQ3NURCG4x3RD/eMa
-#P n0z8ntM7tFnQl3WRML0438OEcZKLb2NqoqToWZVFOfavwLirClPrOrTzwMQT/6dYbFkdCJ/LwG7O
-#P xJTXyGxn5o2LnvnBCVQ+mwDb0oKGxbL9nxbDiqyxsIEK+ocdYYkOBFxckvkVYc2/QeS6EvFnkZwx
-#P NQZ+osxj9h4YHSA/yDr8uhjzSaonqhVvXzLn1wPyNohoedmnLCyHFtjaZ+AwmhYI3cdAXe2whl2P
-#P 8GYOfHMxJe6odc9ffhrxnXhQHm4m6nYvoKpMUPOEOQSekcYFctV0l2EwbGp57qqaUC4JF6ZipBK2
-#P hNg5TKLzQPrpszVRK2OWs2HCjhH6WJC8JD1QIiJSq7961wR4J+ECmQQlHURZZPTY3Xbs8LBmIHV/
-#P kmtW+ZZ3SoszFP7Z/ahKnY5K/vPjPEtW1nnpDnezsUXf4AIsUqNKmX3nrX4aGMxFsi9c3RfZN7fi
-#P 17EJHF0PWTv7tVyaQ8EIfPL4v4+lRrj51tAiOBDbGKKqkW/KGrZ2jlIYn1X03Qd+G/bN7+LqH9iK
-#P 6HVHPEE4tKoc4ldAsOUCaQpDIotYTsWNe3W+LnBy6fGH9Fbg4iT/qBTQkiFxS5fvA0q74pbmLCQ4
-#P FCCWRZgSFGTpFFH8NN/KrWwJTYEUO30A9mvXxpZIEMz/iWmeQUk5J9Mrq3MpyL5mApZ1wqJoOYoP
-#P iQUC1tes8e/8cePqcHQMJ+nzrkiWnQUesvkLKvtFlFFsnAyOTjQji3XirAOY50wCT1BaPXhGgTgM
-#P Z6xPDD9v6ktrL9nJCNuW36GKQMZTPsNdd2dPWavzsE9Y15zp8DEUIPyeNw5QcBftwqzLuw8oy2GP
-#P N4RBdZMgbqMS10JciGGxy5ualzlPWKx2uiD/zz0lNdGIarRgtLABoXa0RZcPiHXfnITOQIDZG1IE
-#P vWYTEAfTZfuUN8rAZkKMGfayX/nDXN7Q7tbvL1jfOhhefQc3X+U0StS1U2pg/dNB/7cjmH7AlTjO
-#P 4ziop3Nl9kRm/pcIO+nhOK7GqGN3jSiZ5i1/OFWtT+6wpBrO9H63jPop9wznxWpz78f4JdNBQUkb
-#P pY3tCNJO5zojrSvuAHV9YIvRoTd1JAWNjGqhgPktPjMwK/ftnoNt0fucLBI3qApJUCnOhVUqw9Mf
-#P 6cWnuupeNYZKOym8qsKb31FcZFOGIXzXFMXSUNSob2LHpA/Ol5QFFyg/I7IcY9eH1+2SInbzl7rs
-#P MF/7GaYtGTB8tNdXttHui4k/L1bmwgRw5CTG0LZmO4XfvIz/SM9f97cd18LcCJMmp0/NoH1YknU7
-#P SgJGbZtsx1NmBJu1wF3potqnhgrftFQVljMGvO9Vj0AcZh22NiOlUkBbFw4RNCm0ThzeianLEjdM
-#P GBrQ+R/YWPtH8q73zufyNLlWUD+IlaDF4LOuiLhmxQ5OfOEMOhF+YSMOwszkELxHU0mLI8KJYlpX
-#P sijrfXMp+I0D+8U93Pyxthy2exIuJMglIpI3lbowSa6PArh3NeWLC4age+c8oD+AqLvDS0lXi/f0
-#P geWNqh3lzRS84H6dBwcM5CJYFlmV0bidIevFeFRwVAf6w1o0K8BTOl7XRojocoH5E6/qKF5QTvVU
-#P ID75iLOwMaVhXvJjCFFli/f2ZBA4JwdMQ5yJqvdx8IDaPzqqm/HUTylg9e9gzTnxr/EQvD9jjEFK
-#P vmQcro/53/RAqJONofeJtvmGJJTyqn6/fBuOaoDSBNfqeioOazqN9AyTP96eK68p3bJvOMhrhcNc
-#P svNTsxToS/Tc7iG24O2/UeTnjJfzE838LiQ4946uJ1R36Z+hNzsKGOUbwjOhGVquSDJd+BCdb3zc
-#P Y+QFTqXvDrpojV5znvf+UDNExDkZm0GJcsqDwgQ1mDhMWd4aIxEE346eCocC0iXX6Cqrdi/5Zy2R
-#P u+8X0nIJhFHZcbL5AXDffsQz3zmEkEehztAYQ6/lIKB5rzd3U9Bl5UB0GPBLju6lyRnQtl/jAiOG
-#P yj/0EqAem9BOQ/ogyFKJ5Jo60cvfB2rtI/2F7zVW/cxpQnji3cjGRcaUDrUZdOoz5DNKKcNitrUe
-#P 8YU87j1u8F/iWCjnxtZdKJ1MT8J+9e/Da7tVudALXl4OgAg4FIKrmDXiY1Ewctfp07Q+oLP+gB4M
-#P tNKIZBbeSoL5SUYMOhYOYGWh73tNEqwAFZWKd0yQM1XLFgWqWBj89Pnk5UoXnOkzo7xWUVOstBbU
-#P hhBBysl6tJ7pQFntnEE1t5M7ea0LZEXCoEOezTE35KsfVFSjWqjPNXyMj7ucHInFgqYBXxqu88BM
-#P szv5JJvt48ILb2aRikevtR7o/Mb+jeXAouLo6BLgfdAjPnwEKXhNgWOLBn/Yki1xlL5y3OP7b6+b
-#P 4/xeDAGJqnL1SGDv2Nd71uwTXtmj3zq/SGkCQGmGlLDrXsxsPnWzDeLS/+GWC4qBo8PD75vdGTWQ
-#P MM0bnAWPI6n9T+TzqKK4MyHFOq3y7DU12x8SK8ng4CaHAhrLilXuXXRUnBb5dTb/CHCgNYeNU5ER
-#P EPy10r7oRH0n2fdHNdSOBBfEgHnKIUMEZMy/gGnzwMJjteQwnHilNTn8ig4AWt1URsHh98mnlhAe
-#P 5Q0dUwpfEwNGSwKHwTaA8IqL2/b41Hbnw+llmygSF6Mc/39iJaRmWJpXJq++o1bmcPjsh688ELKa
-#P 2LJMuMWix6p43WKg0rVREI0eYHhIp9gjxdkhtouOjZuf2OtX8D4QCIacJwQKxDj75v0JpnrQDqhR
-#P KhBphz9IrRVrDljt/Dvzi6iEcfaMhjs75COukm6onFkvxdYC3jwIvQAHxeHFV4em+cZ9d5z9empB
-#P ZI/zaz0x84tkPHBrwZFtGq5J+zQmwEUZqHVHWLuyA/cJ6EJOYG9p7KB5nOOZWp26aw6nQup5I/6t
-#P 6Gh5J0goGgvuWHGTWsndIJVRa1fS/F1OzEuRA6Iaud0t5W4Qlm/hSZ6zCKxQgiz8Y0JgQjq+5ny2
-#P PovCItrbqsSJ8Lx7H81pAkx4aryDK2/78mIZ2LAu0dvhLSBYjwgOUAkjSxRHzozbSCQ1F5WoXYYX
-#P lKuyUUW61CZWN/NT03PC0ps/fbWOEFhzLb82x2b6tLhJZypahsSrWpi85uTkTkqZkwnPV/eNpaKE
-#P eSi+BJJV1assAKuumpI0HLJykuXyLY8UhY6IEPRxNJFjhfBOH+mV69nNWThDPExCk+Sz+0QO1ruQ
-#P cp+qdvJjYLQRtdD1QU4baq1M0QHLztbuVek3JSc95JcmYB+2AXcNPquDWWWNIKsSmctQvxH8s759
-#P +Lj2Lwu9bLg+kPcqcIf2tGVDLhPsf3LPYjh9krPSFbUaYH+fjbpVMjzNcSFF5rwIQMmhOUEdDc5L
-#P HlXdnC4Hh588jtSiqsMj64pzSSdp/DHoBNn46e4pBo+9l6hWT+M7ftuY8yxPz2feYKUq/PC5Jvb+
-#P UTU3F01K7CFridzErD6st3Beg+wKR/qDCe/BduaKCYfnTv5owzDWjp0jrEDPw1fTsaIdp5MX5d83
-#P qWJMugiRHLjSWP2vunxq16wYkhPMpsxg64s2r8+Al4RXCaJi/RW7kbaWri0EoxRZFy8LDMITe21u
-#P RBu34t2ytxAkYVOdowvJ0yMLHCW2oZUQFbsx4F3VNC0fGDmXAfCnJ3HKuZB9oMYc7uFjQYFiCGlW
-#P 1BRbzwkHeVhR1ISHNRmvLZ44Jao1YnOcPw3yLpO2pyyGwJ2lUa4rYsNb0iDmCVfLq1NUIWUeIvJJ
-#P O/QjQXonijJ3R4MlGT6rxcP/Gz9TZYQNJadnCBXFydd2pixhuUqWlYXLcpWTMWahWttvPrtGWqvu
-#P vCyR1+g2nP3u81k0dXUpAMs9wPQ7yOG4h+aWcHg53B+9/FXKwErlhvKWMzGsUyCQFHjR1zfWlSrx
-#P +pMIkRemAstLMExjPK4klZFYdOewbxBXQEXrIevXWjP5W+/Yvb7L6G5Cu9Ffb6IWB4pLCSHwwEfu
-#P 1ECuLfh5++aBImau+VOEemrNQFf6QTtUwNgHvUEs4+WzXGz7ylGMf584V7VfSa3tRtxaaYVrU/ml
-#P 98O50wpFLBgJ94OPNR7LwJHHOJE48TL9ygYsOIFX0Zp2Jg8t4CqqFtvfR+sDIO87V1XUBuUG+j1w
-#P qSztLeTJJDeJV4P8kLEwqoeSoCuN1r2VsUbi036rsosXJkVVL06EqEmirJC8RS9Pc7qOMbWy0L5w
-#P Eaqgkk2NsbyiDesfn2HVgUhvq70jbWbslM3tFYk9ou4/XoVOgEQexKBMkRub/3CqgVWldkVuGzSl
-#P pbOw6gZXnZ+nJ1mSf5VoxUspg7xedKY1ez/X4UX+G8AnqwEZteqlr/yXpI5kiNOMGXSjbnO6PEOt
-#P p8rjUtDdsU5OjLWuyrGCE0FmDl7BOvglgkUr/oonfVZGErUAAXla1SYJyppw/YnKwmYO+GNxYuHr
-#P Q0ZNOC8O5gbdzbEf95GBu8aE7cLMlK9Pf+VWCUs14xvRO19Q/kRnBMjX2l+01uVhGI/5WixGaQlK
-#P N0WoYOIXOXtaUXU0aEZzJxr26nkZ6ZFSmeRwtMaE/b5wfnZsn0g8Sp/GNdKJODKQMrdXk6TzJfEa
-#P HtHuVX2dlLhuufzVMdiwLm5T7UgHLPRRuvRyOlHUD2frzE9w1wbQvKr9UAOlsISKFI5uAMqmi3Uf
-#P URwifzkFHaFZUFgvkhNZTLKQlhK+NQjuaWpJlnJ07St27ZXaCfKwLKFnmEE8Z318BDGKGF7bqMBh
-#P W3D9RIBkMfUq32fuQ6H+JaR682KAokZRXyweII9h6yZxM4yUnhKu/yk8DkiKvyXoEZ52PZrVA7sg
-#P 7sFLipEdL3bsA6IONTpwpB65imOIynNmWaRbXnLg+2Qo6pYdMMsTq71Rof4yrYuSvJ9m/YePd4Ja
-#P VQfBIDjShQVWeSA/PxUUbwe1xs++X4EonySsYyRQHGcUK5SP7U3AKDYxwX25m45Qa1EYRQYbIwEh
-#P DW5FE5dTGVO5q5/qdlx+IK9lME7MZ3fzwbG3QJDOB55Z4b/eKffkIXV/FOwdMxk0KuK9y5c3mCzN
-#P 7ySDAzaCUmj3LooKjF9aCIKsKdp0HKNXb9DlFjCsuPDDtvqnC1gIQGgsxEII2xprz221TEibF6UI
-#P /ZpvbkuUE8fX5/04UE8mKMKpS55lK6DZRPTjWVculMfO+6HwabWosbB32ACAGPAZw9b9Pt1lThGp
-#P NSUqk+Pz3PsA00vbwaPX/Sn0BUZOXZrbzv1Ikdltv9ecmRtnS4XpeWXzg4qXapbqfVzUEabZh44h
-#P 38QmEQOZy2GbNqPAe8lq1m4NOJQ182sAN1njZBzzPC2CyMNywwBQdKNvUd8Y+DlhhQwlMPD1Gahj
-#P xsVOUyDlGAYD6KoJMfSsn7+0rvEiDPgbU8ds4zQUtJ76GqKhg3bMeh6GVx4Vj4EQraH3UxsEjckW
-#P jFOdatmw4RRH9VsUNefRxqLtyG2B3tAhcOqd4NL4smE7bVQu/SmlrjFFFo66BwNcT0G/+qtfslXR
-#P Q2dPm6vVwVT4w6TIJI4A4PcdTYEfo7GkEhC2yYTDBICLheHqGGdH6ZT/PrECTIl+ydHQDG3TGmyG
-#P 3c3PD5liQkJewlgQYqPwFYOI/cbqFumxwHOfF15J0dkpYTOKoiGS50Yaykcu9WoBDi4gjRgfuN6z
-#P YPg3UrP5bqbg6djEvJC+QJomboVoVC8uuXsGo4caeHU1Yu0zUgorwVsJlR+nnFtvThTVaFHT6b5X
-#P N+sgrisb9RaXv5FEhO4PGIPrfAcLKdqiteEIT1SpL7sDAOlqW+GR82tkzeil8lXC5sbyKbomAFUx
-#P RppB93LnqibSggveXsiZM5BgfFn4GryofgFO0fqCJdAb1vnZwQm32XETRlL1A6o+Hq6vReMLebxO
-#P wPz0w3HmIGRfojtGeiFAmlhPnLq/AOdxeTxbVZim+VnxGind025/vAAPIdsGoTGerKhoyhQA1Fua
-#P wJodmO3HUJrbmfL5aEU7WHV095VQNHEeyTgd26IjCxJ3pG3zE5/4CPgvhANgIPE9RIHDW/NLI5S3
-#P ZQmwLUxouZFeSFDAXuVDTwPJLbIa9Df4K5d+dlmEcuxrHopeVIoiVjMGW3lr8sXwh5Ix2oDlzELx
-#P Lg4u5TDdrbXUo+OYPLJQmOxC5J8MC8L1+aOtzRmfuk9Mb8kWYWo0UYQ3PadZfZv3nAscMedDBmaZ
-#P IbF1xS4xfy06SS75IQkUSaCvDDvDGTFfDvYUNTC/tWQ55mOy/gtmGhyfGVfmxFeEE48a0G2CgfJn
-#P 2Vz3oR0r1bAIa3ZQKmWNT7+V4IFzI3rA03xgnrrxOoFXt/TW0QFH/JoC+KRoOswgy8K+Or8SU9iz
-#P qwoeeyPBwa9ZMnZtNPPF1RL8xs889v18J+yKX4/nHzlLStDcstkVyF4tbd4u/5LMCUjmCuidISsB
-#P bQIB3IvJC6sJtJKfehRts4Y9Hatcit4fGPJCKFDhiSfMy6dGYEl8d138AFU+kvyyU8Fr3ty7Qp0w
-#P Mhh5QtqkPVUiCSsIuIQfaSzkLXZcjf9xHbZgnFR3GbknxPnNJ+tIe7E84m5X5Uc1RjZFExpOmuyZ
-#P t2oqyVRtqWnKn4dTiA0BG8ICC3kZX20iB14u41+6c6Vj9Yn8+gSQpV37jZwxD04TuKZba1SOfZR7
-#P io750hpfmOJ9tG9rRdf8yP+5Hlbge/fdcRVY+fwFhpRM853mN/PcFiAzghJjSmgHJ//QzMYkCktV
-#P TnBRyXxo5GBlzYMx4z1/3DRr/IQkW7Fm3vdubAXEo3LggN5ntvqMNglQReDij5OZU3HCAhK59MoH
-#P 493tSyyy53jhroCz+p3itKRcukaYWCvqCok0Q7+xpLSq+BnfoWebOHTYsG2xwfhveZaspeDp2zFb
-#P I+WVSE+vJrlQ2lbAo1kKixAaFTSK7o15JiU6YvOdcHJwn/EE4pHC23aQxCRHb/GOGyXK/fZlg7sl
-#P nAg2LQhQ8p3M/pteCRV6KP2nkCUDOtZtPY7td70IF/zwIEdfxORHfptCV7Nx5uk6PK+T9y5deSzP
-#P Onon/lklYx9Omf1pOfVTQkHvA8er906khDb8vUsQ2PNQ7fB6UWgqj9dzzkrQ24KuMI8MbXVx5X57
-#P Q+iHGMAYiv19UBxHM6C7eLzfzB/L9wGQVHB3DrOU8TWqGGxcZ+C0Ndj8jZf8AatiQCuXSUyMOuO9
-#P SDjQblsf2MXxgkurdBNIXrak3+GyHXLdVIbIaVWK2YUGZwa6Pjz2aBkBq7C7yyLCEvM4EM3KiPfS
-#P 0LDLATm2InHlGDEcQLVTf1jf/NDOW0XnAgNBS/+qWRvCNnw3AoNuY/e8aAXVCCsyZW/z0/OgKKzy
-#P dXdL69IJgNon5e0Qc4GruaCymE7rjy+DAb98qVFTmLqp30o/FhC51D2e1WYTKEmFai1zu32PLiTE
-#P 56pkNpa8WHpji6/qEoAWtA0f6SCq3BuG8TmhseK0Q0LJdzpJz4J/VOWLUH6yPDMk8Qocug45/Zi9
-#P yUHIxNttFzw7nKOdJjl65xmNj7Tc6LbvMa046v9AXZ9hcBCsJxNhkHkuB3A+frJMrqle5/4RZ8j0
-#P gbrHoWMxvz5Dqo1gfR/NqI2m8y4UqS30JXC2sU4bHtlyjnTDP0/0IelWgiN5uUYU7BRkBEror7CD
-#P u/Nn1jlFpyW04SrwZj13RWtoMRc6abKe1pXcV/wQXXOjS5hKS97hXm9iMrp9qyMUUWKovOktlwpP
-#P /xNiA8Dd1QM6eXueoMfRslWMIGVW1g4n2m5dWfOevkCkzNk1xFcyDnDn/h9NPFgIWh7Dx9CPofix
-#P fJL7PYz0X/RO87QnsC1I9+XDvbrkuqus6yaLgHiobJPYiy1nj+28ctWv9xulwhY7cVsQNuyPqQka
-#P bUjrZ4d0XLW/497Ts6iUw+d4nh5uIG9vZUN79msyqRd1xAmEwQ02RQ6M2gZpyIzPVgcq9XFpB7n4
-#P X6o4msxJ6k8L6bI/bK0M41NzoKvLntVT61HTXkRJN6VnEdKhr7i03a/nWGvVHS+B2n/8KFd2Ehf4
-#P rX/OIGTIo/Oa27LQUNk3u9jFM5iDGvnA6iTGBiW4jjj/a+ZojNvLYzJOf59j7b4pZkOJr2Ilifuy
-#P Zx+a4YgFPRR4LB+9lhhNlqjZTqKffWu2+zVA1pucVsE5A9ivN1eMeq372IA+2Qp/XQOVjPYawcJu
-#P PWR8UKUr8IfKBmTLKaeEK6KuGbyOJuzTgwZWAPtykS4Pgn5EEsppykfqb39SMGi1NBR0AduApxyg
-#P AuIJ3Iu1WL/nLaJGbN/lxGlVPHIlJIdjCVSXZlH/4ziGsZnXIRjwB4m5RkwUht/jEB6pZOAqDcya
-#P z8Lb6OmkfWy0kZk6ssl9buW7JnJl2InCS/EPrGSiCNzLezNMyNDjGHAyYtQ+va2MtykKc7a7NIF8
-#P 0qEzgPgxAT9BCGQRYEkzG+d/8lKObqhHUguwfvNFf+/x4jEDOQAK5RHVNmMQY3hl8DBTGsYbaN2Y
-#P ILRVRb+dk+r5J1tM6DXVt5UBfsptp2Tr87Bgjk4t2xJslBZnvlNrPNu2qBirhQyxmR6PAsntDIPc
-#P Fs3WMI+5MDhIjikN3cSDUGALNsYPviKjDmx9+oLmq08Oomz/7TGcl/6p8pWMm7x8RJBT0ej3C9KT
-#P Tn7iLdQrqcs+VUHd5G7WZtqeiTSlhy9uqWNNHPy4xL3LnJKklEkWkXAdhD5LrECnoVUkvWlEm/Ne
-#P cGUgPgOHVvrcRmNZ57vXUNMm1qm8pZVsAu6SAuZyyWB0ZAsEcBJF+scorkDWsEcFXv6QfdwVEDh3
-#P gIthHEChSDRU9TfZDU6o8JbpEistSjhfoILA+2h2cyxgwo6u5XiRfcDeTLUSJSEx7k0KH+lnSThc
-#P OQAFBw25jlhN4k9TJt4MWWruUFSTgZSoSSes84YSISmF0sg7vw8WFDEaFMblHu3e/q6C8sFyCBHr
-#P 92tbjw5bsBhOXJaJRvewNd94kDSFf68vbQmDyQLfWFyajOXLqlCGtWzIo5z6mP5IclZwBziSyfK6
-#P pOldfM2kZ2kc2j0foQ30OzeBqj+En4OYS5gvUs24lIYv6jDbhM+APllWo+UEivU6dPMG8yJB1JSJ
-#P rlTkYmYaNxAw+6jTILixhvfCout/OP6yBH/rS23LrwDS5B5xNoD097t3dZtREyzpDXHwcNq/+45k
-#P lHLoWdlnUKtgafeLtvrLUM6nmhv7R9sJWd0/6VDpAsB8L/6XQEY2sqsab8roHnBQf/vDbmoW5cGS
-#P y2LXJ1T3SSM09ILr8aHTsIttRK85Xky7D1S7SWhTHyPStwFADxxAPUYyggYZOciVd1TZeU1KFL2k
-#P LJzfS2WZla/8posf/HcBTqDKL8wV9XUA0xKNdWhbgOnYdz/yAdvCB8fuRDDf+8pc9BJdst88oQM5
-#P 51N6srPetPfD7D1zQGgdVx51wtDrRtxpJw8TYgLwfiHAzZSno3hAjpJEIvbZIy0BuHwo/pmuFJTj
-#P UZDawAGJRBLAZLp1q/KSrlTbIBMw+UMXNPd0hrUbTG6TpPSHyCAWQM0h/OeK5fa1ce0zJGz+Vb7b
-#P Rc97ZMZEnszhqAtrhDVcXNnF11aL+2fqaBRPaFlTEA/ycqURKb22l/sAsyie9CaWoI2Nqo18Ufsm
-#P BoK5agtjQF5KUknPfoHDskAWSjoXnJgRnADQAY1p5tf4d8UIEqsDUW3Nt12XMFdCYm4kDOU+gWd5
-#P HANcQGjVV53fFr/Z1wIVMxSL6+AFD4FWT5H2NsfX6O+JRrMbtsqp/fgLCS/zgYMoGw2D89LYveJL
-#P 7db/oSEcZd3feGKuiUvjrepNN0qu9vpBIBmvWG2Ff6zWJIjZCiRGd69rlP5EhHF0/Gf2yZian7fQ
-#P RKLd8Et9uMYyN6qgtFvUE5I+nabmHiqkv3FG7lxsdB5/qGj69V2A+5JT93HIBJvYjxDti3L7+82i
-#P C3QySAH7f7GZHSfC9uneB6Twx2CJMT5mNMjkjG4U/E5SUDgWgF8+xcidJ0M6lK1CNKWO7x5oLNC9
-#P heMUCZTvI+HqjSj02anVVfY9e1pnuxB0x+GqI2lYlIM9vELTFMGsDPGTHmxgD4ZGWOJ8usYctwyT
-#P 8mmize2EN2j//j+AlPcOIfpQSjUiHzVT4L6C66DuYbz3S/Y+rQRHuIL8fRdGCggOuIhXQdtmL/vw
-#P tTj/6sSGfrlFB1Vrv6OMNC+Yarnu1HL7iVNh7amNtDH9PKzKMbW9LM+xXGF0XPEFK6O5pTBQVZY1
-#P hCM1aQzpBj98r4BmUq0QTuMhjMIEaQRBreFajfimsNMZd86JKA5GBQoKnSPmHJxMD/YW7dZliouk
-#P mCAToI7o2AJMHZVfioxsi/JX7cYlJiWwAQcrQuMo0FbjxlhIP2P3ZuIlHcHq/t6ovEbFN8SE3Rts
-#P DgzDNEYO+s7QNZb9ygaESUkANs1Y3Dpn/1tCC0BbvKFYP/sC+kq9pve4QORuD9H2k2I4agFx096C
-#P x3wtXIVwptZ30T7S+EOtoZaaCuY5Diqs+4td4FgoxaZjFlhBzwPXMBP4IJL4WO5JhYDlLVGPj1EA
-#P QJnEU2tDg7TFiXtnOY8npr+x+3puzQZFDHmdTBq9DfkyQYVksaq4GGogeQF93/mv5pgGn2QcWRfy
-#P p9PKtlO//o9/7bLg/wuAgjaQoKYur3E5fLWE0UXw9yjbqzdGv3nMkSYvm1kOwSumfPfPnc6QOr+8
-#P FGbv6Zq0nh7GoyYXt4ts6hyc+fFz38xazJ2na29jg0Ara0LGKo/M+u8RyCR96yuPV6ZoV6ydFSty
-#P TMpw0+mxv0x/GaPYRW3F5HroyijTiuMh6Fsl2jiv1J7XhK2GYFdpVggEI2+9E+MR5QAaED9KRubZ
-#P uTdTHKCuHbMRaz/S0FCLApM8ftwskhySFXDMcQyuR3o5T64cQrDySV1bATukGAHwpHwuoXa0Wvqi
-#P t2dfz+JvvDgqIOPzVhxaCs5Ev2TbDmZDOQsUdthSnYnU11YkQVn9Eo/IqbLwBroooUHiOavIBdvH
-#P ghm8U2KPAFTUJlxziDwPZn9KCJfQRKbbAEl/LTJFyLkF6KVOXHZqO9rrpQ4IUf6zYPEm2Sa6bAqr
-#P jRe3iB/dR5XZ1Ye1SMSOu6Jl3f3NNb7wIFPMp7qgOC9qDu6i6XzBo5zeXQ6R3m8FmQ6XGi8t5Rhc
-#P 36rrrs4eoB3ohdYFjPkqmo6xIbRQQ7C2Z2XwcCazaolwwnnkUgF56pZFtgFycBIFTA+HFNuyuDs5
-#P LXbLw0xMhBLw8YWMqJ15l/AsDBKHj0txrGOaroceSbLQVOcyE6DUWpfDDqyx5a8h7h+Kk8hdENSn
-#P m8+gN8IcvmIimAOI4N6EmFL3aENlOZ7M/Mt+DpkdmnMEjol1gP5R7HrRNdwc0j/xIYnB4LZSfUeF
-#P /dB6ta6HmsN13LPnDMDhe1Ho0Nn5XvHOYNi1fAicCv7Pewwftx0JGaNgAmliDl1RKVV7pcd/szvR
-#P WC3lfZ31ctP94bNIHwbtXQSFBjpLKARSOdPm0JiMqk/G2N8xgF+AQiuUja9Q+622lt79VRXSkFrL
-#P GSxQTYLyIgwYOf0ufFEvLL7FLkQbahJOX/Y25zXcuHr3K2wMOmQI+NdEXn/4feB3McUhZCYrJJZR
-#P GfLfDPqtHhPIHu9CdYfGJ9nRo+MKWbC6fTt8iWaoFpedWKNObVizA0sKG+F/mOmeZFaIZ+Z8VPBH
-#P M/PUHWKZNKoJofLoHP+/6HJ3In0Tht9fZcnkjqFyaq/6BTBdu9UXkOguNL+cVJvdEQRqBXnnDJGs
-#P dfaboJOVxydePC8aAdytWL/OimsC4G4134nZV+U8GzMkeZ5tkQDCvedPIjYkAwJVMnkHFzlDIjbZ
-#P 9sXmT9EPvMV5QqQSmtpKs9sQlCG9vabd73M/Lol7Ss/GI9JjzknrEPuCQKf51iG+tzXB4z3JaWbB
-#P Yqlc/4VDoa/nx8G5HF3ZUSAL2AMwZsMnPgAI1acuPzGXtRsCZrY2jqoLz1tEdRAXhRc1Q+uZhBJ/
-#P wF/p7Yvip5sNz2hqK5boWk8RviqdcU7JvV5Jfme7SEBTB6pDZ7KGfaJgXLFvQAAAAEKsCek5tkfl
-#P AAHCXICwBACHxP0uscRn+wIAAAAABFla
-#P_END_OF_FILE
+      - name: Set up Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Set up Gradle ${{ env.GRADLE_VERSION }} (with cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+      - name: Pre-check Xposed API repo
+        continue-on-error: true
+        run: |
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://api.xposed.info/de/robv/android/xposed/api/82/api-82.pom || echo 000)"
+          echo "api.xposed.info HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::warning::api.xposed.info down/slow hai (HTTP $code) - build retry karega"
+          fi
+      - name: Build APK(s)
+        env:
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'both' }}
+        run: |
+          cd "$PROJECT_DIR"
+          case "$BUILD_TYPE" in
+            debug)   TASKS="assembleDebug" ;;
+            release) TASKS="assembleRelease" ;;
+            *)       TASKS="assembleDebug assembleRelease" ;;
+          esac
+          echo "Tasks: $TASKS"
+          set -o pipefail
+          ok=0
+          for i in 1 2 3; do
+            if gradle $TASKS --no-daemon --stacktrace --console=plain \
+                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                 -Dorg.gradle.internal.http.socketTimeout=60000 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"; then
+              ok=1; break
+            fi
+            echo "::warning::Attempt $i fail hua, 45s baad dobara"
+            sleep 45
+          done
+          [ "$ok" = "1" ] || { echo "::error::3 koshishon ke baad bhi build fail"; exit 1; }
+      - name: Optional re-sign release with your own keystore
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          for apk in "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk; do
+            [ -f "$apk" ] || continue
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" \
+              --ks-pass "pass:$KS_PASS" --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:${KEY_PASS:-$KS_PASS}" "$apk"
+          done
+          rm -f "$RUNNER_TEMP/release.jks"
+      - name: Collect, verify and checksum APKs
+        id: collect
+        run: |
+          set -e
+          VER="${{ steps.meta.outputs.version }}"
+          SHORT="$(echo "$GITHUB_SHA" | cut -c1-7)"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          mkdir -p out
+          for t in debug release; do
+            for apk in "$PROJECT_DIR"/app/build/outputs/apk/$t/*.apk; do
+              [ -f "$apk" ] || continue
+              dest="out/${APP_NAME}-v${VER}-${t}-${SHORT}.apk"
+              cp "$apk" "$dest"
+              "$BT/apksigner" verify --print-certs "$dest" | head -n 3
+              "$BT/aapt" dump badging "$dest" | grep -E "^package:|sdkVersion" || true
+              # Xposed module sanity check
+              unzip -p "$dest" AndroidManifest.xml >/dev/null
+              unzip -l "$dest" | grep -q "assets/xposed_init" \
+                || { echo "::error::$dest me assets/xposed_init nahi hai"; exit 1; }
+            done
+          done
+          ls out/*.apk >/dev/null 2>&1 || { echo "::error::Koi APK nahi bani"; exit 1; }
+          (cd out && sha256sum *.apk | tee SHA256SUMS.txt)
+          {
+            echo "## ✅ ${APP_NAME} v${VER} build ho gaya"
+            echo ""
+            echo "| File | Size |"
+            echo "|---|---|"
+            for f in out/*.apk; do
+              echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+            done
+            echo ""
+            echo '```'
+            cat out/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-apk
+          path: |
+            out/*.apk
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Tag push (jaise v3.0) par automatic GitHub Release
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: DynamicPill-apk
+          path: out
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Dynamic Pill ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            out/*.apk
+            out/SHA256SUMS.txt
