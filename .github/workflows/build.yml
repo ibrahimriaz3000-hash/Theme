@@ -48,7 +48,7 @@ jobs:
             echo "Project files repo root me mil gaye"
             exit 0
           fi
-          ZIP="$(ls -t ./*.zip 2>/dev/null | head -n 1 || true)"
+          ZIP="$(ls ./*.zip 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "$ZIP" ]; then
             echo "::error::settings.gradle nahi mila aur repo root me koi .zip bhi nahi"
             ls -la; exit 1
@@ -62,6 +62,18 @@ jobs:
             find _proj -maxdepth 3 | head -50; exit 1
           fi
           echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      # LiquidGlass.java me tintColor / tintAt declare na hon to build ke waqt add karo
+      - name: Fix missing LiquidGlass variables
+        run: |
+          F="$PROJECT_DIR/app/src/main/java/com/dynamicpill/module/LiquidGlass.java"
+          if [ -f "$F" ] && grep -q 'tintColor' "$F" && ! grep -qE 'int +tintColor *;' "$F"; then
+            sed -i 's/private static int tint() {/private static int tintColor; private static long tintAt;\n    private static int tint() {/' "$F"
+            echo "::notice::LiquidGlass.java me tintColor aur tintAt add kiye"
+          else
+            echo "Fix ki zaroorat nahi"
+          fi
+
       - name: Read version from app/build.gradle
         id: meta
         run: |
@@ -75,6 +87,7 @@ jobs:
           echo "version=${VN:-unknown}" >> "$GITHUB_OUTPUT"
           echo "code=${VC:-0}" >> "$GITHUB_OUTPUT"
           echo "Version: ${VN:-unknown} (code ${VC:-0})"
+
       - name: Set up JDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
@@ -98,6 +111,7 @@ jobs:
           if [ "$code" != "200" ]; then
             echo "::warning::api.xposed.info down/slow hai (HTTP $code) - build retry karega"
           fi
+
       - name: Build APK(s)
         env:
           BUILD_TYPE: ${{ github.event.inputs.build_type || 'both' }}
@@ -114,13 +128,24 @@ jobs:
           for i in 1 2 3; do
             if gradle $TASKS --no-daemon --stacktrace --console=plain \
                  -Dorg.gradle.internal.http.connectionTimeout=60000 \
-                 -Dorg.gradle.internal.http.socketTimeout=60000 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"; then
-              ok=1; break
+                 -Dorg.gradle.internal.http.socketTimeout=60000 2>&1 | tee "$RUNNER_TEMP/attempt.log"; then
+              ok=1
             fi
-            echo "::warning::Attempt $i fail hua, 45s baad dobara"
-            sleep 45
+            cat "$RUNNER_TEMP/attempt.log" >> "$GITHUB_WORKSPACE/build.log"
+            [ "$ok" = "1" ] && break
+            # Code ka error dobara chalane se theek nahi hota, is liye foran ruk jao
+            if grep -qE '\.java:[0-9]+: error:|Compilation failed' "$RUNNER_TEMP/attempt.log"; then
+              echo "::error::Java compile error:"
+              grep -A3 -E '\.java:[0-9]+: error:' "$RUNNER_TEMP/attempt.log" | head -n 40
+              exit 1
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::Attempt $i fail hua, 45s baad dobara"
+              sleep 45
+            fi
           done
           [ "$ok" = "1" ] || { echo "::error::3 koshishon ke baad bhi build fail"; exit 1; }
+
       - name: Optional re-sign release with your own keystore
         if: env.HAS_KEYSTORE == 'true'
         env:
@@ -139,6 +164,7 @@ jobs:
               --key-pass "pass:${KEY_PASS:-$KS_PASS}" "$apk"
           done
           rm -f "$RUNNER_TEMP/release.jks"
+
       - name: Collect, verify and checksum APKs
         id: collect
         run: |
@@ -175,6 +201,7 @@ jobs:
             cat out/SHA256SUMS.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
@@ -206,7 +233,7 @@ jobs:
       - name: Download APKs
         uses: actions/download-artifact@v4
         with:
-          name: DynamicPill-apk
+          name: MIUIGoodLocks-apk
           path: out
 
       - name: Create release
