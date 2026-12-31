@@ -12,7 +12,7 @@ on:
         description: "Kya build karna hai?"
         type: choice
         options: [both, debug, release]
-        default: both
+        default: release
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build (${{ github.event.inputs.build_type || 'both' }})
+    name: Build (${{ github.event.inputs.build_type || 'release' }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -101,20 +101,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
-
-      - name: Pre-check Xposed API repo
-        continue-on-error: true
-        run: |
-          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://api.xposed.info/de/robv/android/xposed/api/82/api-82.pom || echo 000)"
-          echo "api.xposed.info HTTP $code"
-          if [ "$code" != "200" ]; then
-            echo "::warning::api.xposed.info down/slow hai (HTTP $code) - build retry karega"
-          fi
+          cache-read-only: false
 
       - name: Build APK(s)
         env:
-          BUILD_TYPE: ${{ github.event.inputs.build_type || 'both' }}
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
         run: |
           cd "$PROJECT_DIR"
           case "$BUILD_TYPE" in
@@ -126,7 +117,7 @@ jobs:
           set -o pipefail
           ok=0
           for i in 1 2 3; do
-            if gradle $TASKS --no-daemon --stacktrace --console=plain \
+            if gradle $TASKS --build-cache --console=plain \
                  -Dorg.gradle.internal.http.connectionTimeout=60000 \
                  -Dorg.gradle.internal.http.socketTimeout=60000 2>&1 | tee "$RUNNER_TEMP/attempt.log"; then
               ok=1
